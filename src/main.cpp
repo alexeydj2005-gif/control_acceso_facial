@@ -7,6 +7,10 @@
 #include <unordered_map>
 #include <memory>
 #include <algorithm>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
+#include <utility>
 
 // --- MySQL Connector/C++ (paquete libmysqlcppconn-dev) ---
 #include <mysql_driver.h>
@@ -27,6 +31,27 @@ struct Muestra {
     std::string nombre;
     cv::Mat feat;
 };
+
+struct Acceso {
+    std::string nombre;
+    std::string fecha;
+    std::string hora;
+    bool permitido;
+};
+
+std::pair<std::string, std::string> fechaHoraActual() {
+    const std::time_t ahora = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &ahora);
+#else
+    localtime_r(&ahora, &local);
+#endif
+    std::ostringstream fecha, hora;
+    fecha << std::put_time(&local, "%d/%m/%Y");
+    hora << std::put_time(&local, "%H:%M:%S");
+    return {fecha.str(), hora.str()};
+}
 
 // ---------------------------------------------------------------
 // Galería de rostros (archivo galeria.yml)
@@ -116,8 +141,8 @@ public:
     }
 
     // personaId = 0 -> se guarda NULL (rostro desconocido)
-    void registrarAcceso(int personaId, bool permitido, double similitud) {
-        if (!asegurarConexion()) return;
+    bool registrarAcceso(int personaId, bool permitido, double similitud) {
+        if (!asegurarConexion()) return false;
         try {
             std::unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
                 "INSERT INTO accesos (persona_id, resultado, similitud) VALUES (?, ?, ?)"));
@@ -126,9 +151,39 @@ public:
             ps->setString(2, permitido ? "PERMITIDO" : "DENEGADO");
             ps->setDouble(3, similitud);
             ps->executeUpdate();
+            return true;
         } catch (sql::SQLException& e) {
             fallo(e);
         }
+        return false;
+    }
+
+    std::vector<Acceso> historialReciente(int limite = 10) {
+        std::vector<Acceso> historial;
+        if (!asegurarConexion()) return historial;
+        try {
+            std::unique_ptr<sql::PreparedStatement> ps(con->prepareStatement(
+                "SELECT COALESCE(p.nombre, 'Desconocido') AS nombre, "
+                "DATE_FORMAT(a.fecha_hora, '%d/%m/%Y') AS fecha, "
+                "DATE_FORMAT(a.fecha_hora, '%H:%i:%s') AS hora, a.resultado "
+                "FROM accesos a LEFT JOIN personas p ON p.id = a.persona_id "
+                "ORDER BY a.fecha_hora DESC, a.id DESC LIMIT ?"));
+            ps->setInt(1, limite);
+            std::unique_ptr<sql::ResultSet> rs(ps->executeQuery());
+            while (rs->next()) {
+                historial.push_back({
+                    rs->getString("nombre"), rs->getString("fecha"),
+                    rs->getString("hora"), rs->getString("resultado") == "PERMITIDO"
+                });
+            }
+        } catch (sql::SQLException& e) {
+            fallo(e);
+        }
+        return historial;
+    }
+
+    bool conectado() const {
+        return static_cast<bool>(con);
     }
 
 private:
@@ -147,6 +202,73 @@ private:
         con.reset();          // se reintentará la conexión más adelante
     }
 };
+
+// ---------------------------------------------------------------
+// Interfaz: video en vivo + historial de accesos
+// ---------------------------------------------------------------
+std::string acortar(const std::string& texto, size_t maximo) {
+    return texto.size() <= maximo ? texto : texto.substr(0, maximo - 3) + "...";
+}
+
+cv::Mat crearInterfaz(const cv::Mat& frame, const std::vector<Acceso>& historial,
+                      bool bdConectada) {
+    const int ancho = 1280, alto = 720;
+    const cv::Scalar fondo(24, 27, 32), panel(37, 41, 48), tenue(165, 171, 181);
+    cv::Mat interfaz(alto, ancho, CV_8UC3, fondo);
+
+    cv::putText(interfaz, "CONTROL DE ACCESO FACIAL", {32, 48},
+                cv::FONT_HERSHEY_SIMPLEX, 0.85, cv::Scalar(245, 245, 245), 2);
+    cv::putText(interfaz, bdConectada ? "Base de datos conectada" : "Base de datos sin conexion",
+                {32, 76}, cv::FONT_HERSHEY_SIMPLEX, 0.48,
+                bdConectada ? cv::Scalar(100, 210, 130) : cv::Scalar(80, 170, 245), 1);
+
+    const cv::Rect zonaVideo(32, 96, 800, 580);
+    cv::rectangle(interfaz, zonaVideo, panel, cv::FILLED);
+    if (!frame.empty()) {
+        const double escala = std::min(
+            static_cast<double>(zonaVideo.width) / frame.cols,
+            static_cast<double>(zonaVideo.height) / frame.rows);
+        cv::Mat ajustado;
+        cv::resize(frame, ajustado, cv::Size(), escala, escala);
+        const int x = zonaVideo.x + (zonaVideo.width - ajustado.cols) / 2;
+        const int y = zonaVideo.y + (zonaVideo.height - ajustado.rows) / 2;
+        ajustado.copyTo(interfaz(cv::Rect(x, y, ajustado.cols, ajustado.rows)));
+    }
+
+    const cv::Rect zonaHistorial(856, 24, 392, 652);
+    cv::rectangle(interfaz, zonaHistorial, panel, cv::FILLED);
+    cv::putText(interfaz, "ULTIMOS ACCESOS", {880, 64},
+                cv::FONT_HERSHEY_SIMPLEX, 0.65, cv::Scalar(245, 245, 245), 2);
+    cv::putText(interfaz, "Nombre", {880, 102}, cv::FONT_HERSHEY_SIMPLEX, 0.43, tenue, 1);
+    cv::putText(interfaz, "Fecha", {1052, 102}, cv::FONT_HERSHEY_SIMPLEX, 0.43, tenue, 1);
+    cv::putText(interfaz, "Hora", {1162, 102}, cv::FONT_HERSHEY_SIMPLEX, 0.43, tenue, 1);
+    cv::line(interfaz, {880, 112}, {1224, 112}, cv::Scalar(70, 75, 84), 1);
+
+    if (historial.empty()) {
+        cv::putText(interfaz, "Aun no hay accesos registrados", {880, 154},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.43, tenue, 1);
+    }
+    for (size_t i = 0; i < historial.size() && i < 10; ++i) {
+        const int y = 143 + static_cast<int>(i) * 51;
+        const auto& acceso = historial[i];
+        const cv::Scalar estado = acceso.permitido ? cv::Scalar(100, 210, 130)
+                                                    : cv::Scalar(95, 105, 235);
+        cv::circle(interfaz, {884, y - 5}, 4, estado, cv::FILLED);
+        cv::putText(interfaz, acortar(acceso.nombre, 17), {896, y},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.43, cv::Scalar(235, 235, 235), 1);
+        cv::putText(interfaz, acceso.fecha, {1052, y},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(210, 213, 218), 1);
+        cv::putText(interfaz, acceso.hora, {1162, y},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(210, 213, 218), 1);
+        cv::putText(interfaz, acceso.permitido ? "PERMITIDO" : "DENEGADO", {896, y + 19},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.36, estado, 1);
+        cv::line(interfaz, {880, y + 29}, {1224, y + 29}, cv::Scalar(55, 60, 68), 1);
+    }
+
+    cv::putText(interfaz, "R: registrar   D: borrar   ESC: salir", {880, 650},
+                cv::FONT_HERSHEY_SIMPLEX, 0.4, tenue, 1);
+    return interfaz;
+}
 
 // ---------------------------------------------------------------
 // Programa principal
@@ -173,6 +295,8 @@ int main() {
 
     BaseDatos bd;
     bd.conectar();
+    std::vector<Acceso> historial = bd.historialReciente();
+    auto ultimaActualizacionHistorial = Reloj::now();
 
     // Última vez que se guardó un acceso por identidad ("Jordan", "Desconocido", ...)
     std::unordered_map<std::string, Reloj::time_point> ultimoRegistro;
@@ -211,9 +335,13 @@ int main() {
             if (previo == ultimoRegistro.end() || ahora - previo->second >= ESPERA_REGISTRO) {
                 ultimoRegistro[identidadFinal] = ahora;
                 int pid = permitido ? bd.idPersona(identidadFinal) : 0;
-                bd.registrarAcceso(pid, permitido, mejor);
+                const bool guardado = bd.registrarAcceso(pid, permitido, mejor);
+                auto [fecha, hora] = fechaHoraActual();
+                historial.insert(historial.begin(), {identidadFinal, fecha, hora, permitido});
+                if (historial.size() > 10) historial.resize(10);
                 std::cout << "[ACCESO] " << (permitido ? "PERMITIDO: " : "DENEGADO: ")
-                          << identidadFinal << " (similitud " << mejor << ")\n";
+                          << identidadFinal << " (similitud " << mejor << ")"
+                          << (guardado ? "\n" : " [pendiente: BD no disponible]\n");
             }
 
             // --- Dibujo en pantalla ---
@@ -229,7 +357,14 @@ int main() {
             cv::putText(frame, texto, {box.x, box.y - 8}, cv::FONT_HERSHEY_SIMPLEX, 0.6, color, 2);
         }
 
-        cv::imshow("Control de Acceso - Biometria", frame);
+        if (Reloj::now() - ultimaActualizacionHistorial >= std::chrono::seconds(2)) {
+            auto desdeBd = bd.historialReciente();
+            if (!desdeBd.empty()) historial = std::move(desdeBd);
+            ultimaActualizacionHistorial = Reloj::now();
+        }
+
+        cv::Mat interfaz = crearInterfaz(frame, historial, bd.conectado());
+        cv::imshow("Control de Acceso - Biometria", interfaz);
 
         int k = cv::waitKey(1);
         if (k == 27) break; // ESC para salir
@@ -258,7 +393,8 @@ int main() {
 
                 cv::putText(frame, "Registrando... " + std::to_string(capturadas) + "/10",
                             {30, 50}, cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(255, 255, 0), 2);
-                cv::imshow("Control de Acceso - Biometria", frame);
+                cv::Mat interfazRegistro = crearInterfaz(frame, historial, bd.conectado());
+                cv::imshow("Control de Acceso - Biometria", interfazRegistro);
                 cv::waitKey(300);
             }
 

@@ -31,6 +31,8 @@ The main goal is to apply Advanced Programming concepts in C++ to a practical ac
 - Remove people from the local gallery.
 - Show a **green** rectangle for recognized people and a **red** rectangle for unknown people.
 - Record attempts in MySQL (`personas` and `accesos` tables), with a **five-second interval per identity** to avoid repeated entries.
+- Show a desktop dashboard with the live camera and the **10 most recent accesses**, including the recognized name, local date, time, and result.
+- Refresh the history from MySQL every two seconds so entries remain visible after restarting the application.
 - Continue camera processing during a database interruption and attempt reconnection after **ten seconds**. Access events may not be saved while MySQL is unavailable.
 
 ### Advanced C++ concepts used
@@ -54,6 +56,7 @@ control_acceso_facial/
 ```
 
 The `build/` directory is generated locally during compilation. `galeria.yml` contains registered facial data and is deliberately excluded from Git.
+During CMake configuration, the two recognition models are copied into `build/models/` so the documented launch command can resolve them correctly.
 
 ## Requirements
 
@@ -98,6 +101,19 @@ cd build
 ```
 
 Running from `build/` is important for relative paths used by the application. Your local MySQL connection settings must match the values used by the application and Docker Compose.
+
+## Access history interface
+
+The main window combines the live recognition feed with a history panel. Every recognition event appears immediately in the panel. When MySQL is available, the event is stored in `accesos`, and the panel periodically reloads the latest records using a join with `personas`.
+
+Each row displays:
+
+- the recognized person's name (or `Desconocido` for denied attempts),
+- the access date,
+- the access time, and
+- whether access was allowed or denied.
+
+The database container is configured for Ecuador time (`UTC-05:00`). If MySQL is temporarily unavailable, recognition and the on-screen event continue working, but that event cannot be recovered after restarting the program.
 
 ## Keyboard controls
 
